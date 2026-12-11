@@ -112,6 +112,7 @@ export class SessionController extends TypertRemoteService {
   private readonly listWorkSliceMs: number
   private readonly promotions = new Set<Promise<void>>()
   private readonly disposals = new Set<Promise<void>>()
+  private readonly disposalTokens = new Map<SessionId, object>()
   private disposed = false
 
   /**
@@ -159,7 +160,11 @@ export class SessionController extends TypertRemoteService {
     ctx.plugin(ArchivedSessionGate)
 
     ctx.on('session/created', (session) => {
+      this.disposalTokens.delete(session.id)
       ctx.emit('api-session/added', this.listState.summaryFor(session))
+    })
+    ctx.on('api-session/removed', (sessionId) => {
+      this.disposalTokens.delete(sessionId)
     })
     ctx.on('session/disposed', (session) => {
       this.handleSessionDisposed(session)
@@ -190,9 +195,15 @@ export class SessionController extends TypertRemoteService {
       return
     }
     const sessionId = session.id
+    const token = {}
+    this.disposalTokens.set(sessionId, token)
     const task = (async () => {
       const stored = await persistence.stat(sessionId)
-      if (this.disposed || this.ctx.sessions.get(sessionId) !== undefined) return
+      if (
+        this.disposed
+        || this.disposalTokens.get(sessionId) !== token
+        || this.ctx.sessions.get(sessionId) !== undefined
+      ) return
       if (stored !== undefined && stored.header.cwd !== undefined) {
         this.ctx.emit('api-session/added', this.listState.summarizeCold(stored))
         return
@@ -204,7 +215,10 @@ export class SessionController extends TypertRemoteService {
       )
     })
     this.disposals.add(task)
-    void task.finally(() => { this.disposals.delete(task) })
+    void task.finally(() => {
+      this.disposals.delete(task)
+      if (this.disposalTokens.get(sessionId) === token) this.disposalTokens.delete(sessionId)
+    })
   }
 
   /**

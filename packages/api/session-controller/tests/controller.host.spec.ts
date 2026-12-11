@@ -409,4 +409,53 @@ describe('SessionController facade', () => {
     expect(added).not.toHaveBeenCalled()
     await ctx.fiber.dispose()
   })
+
+  it('drops a delayed disposal stat result after a newer deletion emits api-session/removed', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const sessionId = brandString<SessionId>('deleted-during-stat')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    const staleStat = Promise.withResolvers<{
+      header: SessionHeader
+      eventCount: SessionLogOffset
+      updatedAt: number
+      revision: SessionPersistenceRevision
+    } | undefined>()
+    let statCalls = 0
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      stat: () => {
+        statCalls += 1
+        return statCalls === 1 ? staleStat.promise : Promise.resolve(undefined)
+      },
+    }) as never)
+    await createSessionTestController(ctx, defaults)
+
+    const added = vi.fn()
+    const removed = vi.fn()
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    // First disposal starts a slow stat(), then a newer disposal observes deletion.
+    ctx.emit('session/disposed', { id: sessionId } as never)
+    ctx.emit('session/disposed', { id: sessionId } as never)
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledExactlyOnceWith(sessionId)
+    })
+
+    // When the earlier slow stat() finally resolves with a stale snapshot, it must not resurrect the session.
+    staleStat.resolve({
+      header,
+      eventCount: SessionLogOffset(1),
+      updatedAt: 20,
+      revision: brandString<SessionPersistenceRevision>('r1'),
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(added).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
 })
