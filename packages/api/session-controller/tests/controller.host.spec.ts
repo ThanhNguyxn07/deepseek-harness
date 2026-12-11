@@ -1,9 +1,14 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type LlmAttemptId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
@@ -298,5 +303,158 @@ describe('SessionController facade', () => {
     release.resolve(undefined)
     await disposal
     await expect(waiting).resolves.toMatchObject({ done: true })
+  })
+
+  it('distinguishes materialized, pending-only, and deleted files on real JSONL persistence during disposal', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-disposal-jsonl-'))
+    const ctx = new Context()
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root })
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await createSessionTestController(ctx, defaults)
+
+    const persistence = ctx.get('sessionPersistence')!
+    const added = vi.fn()
+    const removed = vi.fn()
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    // 1. Unmaterialized pending create: tracker still holds header, no file on disk.
+    const pendingId = brandString<SessionId>('jsonl-pending-only')
+    await persistence.create({
+      version: SESSION_FORMAT_VERSION, id: pendingId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    })
+    expect((await persistence.stat(pendingId))?.formatStatus).toBeUndefined()
+    ctx.emit('session/disposed', { id: pendingId } as never)
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledExactlyOnceWith(pendingId)
+    })
+    expect(added).not.toHaveBeenCalled()
+
+    // 2. Materialized durable file on disk: disposal relays cold summary.
+    const durableId = brandString<SessionId>('jsonl-materialized')
+    const durableHandle = await persistence.create({
+      version: SESSION_FORMAT_VERSION, id: durableId, createdAt: 2, cwd: '/workspace', isSeeded: false,
+    })
+    await durableHandle.flush()
+    const durableSnapshot = await persistence.stat(durableId)
+    expect(durableSnapshot?.formatStatus).toBe('current')
+    expect(durableSnapshot?.location?.kind).toBe('jsonl')
+    ctx.emit('session/disposed', { id: durableId } as never)
+    await vi.waitFor(() => {
+      expect(added).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sessionId: durableId,
+        agentAvailable: false,
+        running: false,
+        formatStatus: 'current',
+      }))
+    })
+    expect(removed).toHaveBeenCalledTimes(1)
+
+    // 3. Externally deleted durable file: disposal emits api-session/removed.
+    const deletedId = brandString<SessionId>('jsonl-deleted-on-disk')
+    const deletedHandle = await persistence.create({
+      version: SESSION_FORMAT_VERSION, id: deletedId, createdAt: 3, cwd: '/workspace', isSeeded: false,
+    })
+    await deletedHandle.flush()
+    const deletedLocation = (await persistence.stat(deletedId))?.location
+    expect(deletedLocation?.kind).toBe('jsonl')
+    if (deletedLocation?.kind !== 'jsonl') throw new Error('expected jsonl location')
+    await rm(deletedLocation.path)
+    ctx.emit('session/disposed', { id: deletedId } as never)
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledWith(deletedId)
+    })
+    expect(added).toHaveBeenCalledTimes(1)
+  })
+
+  it('relays session/disposed as api-session/removed without persistence and handles stat failures', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await createSessionTestController(ctx, defaults)
+
+    const removed = vi.fn()
+    ctx.on('api-session/removed', removed)
+    const sessionId = brandString<SessionId>('no-persistence')
+    ctx.emit('session/disposed', { id: sessionId } as never)
+    expect(removed).toHaveBeenCalledExactlyOnceWith(sessionId)
+  })
+
+  it('drops stale disposal stat results on reattach, newer deletion, teardown, and logs stat errors', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const reattachedId = brandString<SessionId>('reattached-during-stat')
+    const deletedId = brandString<SessionId>('deleted-during-stat')
+    const failingId = brandString<SessionId>('failing-stat')
+    const header = (id: SessionId): SessionHeader => ({
+      version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    })
+    const snapshot = (id: SessionId) => ({
+      header: header(id),
+      formatStatus: 'current' as const,
+      revision: brandString<SessionPersistenceRevision>('r1'),
+    })
+    const reattachStat = Promise.withResolvers<ReturnType<typeof snapshot> | undefined>()
+    const staleStat = Promise.withResolvers<ReturnType<typeof snapshot> | undefined>()
+    let deletedCalls = 0
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      stat: (id) => {
+        if (id === reattachedId) return reattachStat.promise
+        if (id === deletedId) {
+          deletedCalls += 1
+          return deletedCalls === 1 ? staleStat.promise : Promise.resolve(undefined)
+        }
+        return Promise.reject(new Error('storage offline'))
+      },
+    }) as never)
+    await createSessionTestController(ctx, defaults)
+
+    const added = vi.fn()
+    const removed = vi.fn()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    // Reattach invalidates in-flight disposal stat.
+    ctx.emit('session/disposed', { id: reattachedId } as never)
+    const live = await createLiveSession(ctx, { id: reattachedId, meta: { cwd: '/workspace' } })
+    reattachStat.resolve(snapshot(reattachedId))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(added).toHaveBeenCalledTimes(1)
+    expect(removed).not.toHaveBeenCalled()
+    expect(ctx.sessions.get(reattachedId)).toBe(live)
+
+    // Newer disposal emitting api-session/removed invalidates slow first stat.
+    ctx.emit('session/disposed', { id: deletedId } as never)
+    ctx.emit('session/disposed', { id: deletedId } as never)
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledExactlyOnceWith(deletedId)
+    })
+    staleStat.resolve(snapshot(deletedId))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(added).toHaveBeenCalledTimes(1)
+
+    // Failing stat logs warning and emits neither added nor removed.
+    ctx.emit('session/disposed', { id: failingId } as never)
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('storage offline'))
+    })
+    expect(added).toHaveBeenCalledTimes(1)
+    expect(removed).toHaveBeenCalledTimes(1)
+
+    await ctx.fiber.dispose()
   })
 })

@@ -142,7 +142,12 @@ export class ApiSessionList {
     return items
   }
 
-  private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
+  /**
+   * Build one cold persisted-Session summary without activating an Agent.
+   * @param record - persisted Session header and optional format status.
+   * @returns cold list summary with `agentAvailable: false` and `running: false`.
+   */
+  summarizeCold({ header, formatStatus }: Pick<SessionRecord, 'header' | 'formatStatus'>): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
     return {

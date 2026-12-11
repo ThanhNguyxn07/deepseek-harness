@@ -5,7 +5,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { errorChain, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
@@ -109,6 +109,9 @@ export class SessionController extends TypertRemoteService {
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
   private readonly promotions = new Set<Promise<void>>()
+  private readonly disposals = new Set<Promise<void>>()
+  private readonly disposalTokens = new Map<SessionId, object>()
+  private disposed = false
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -132,9 +135,11 @@ export class SessionController extends TypertRemoteService {
     }), 'session-controller: file-upload Agent resolver')
     this.controlState = new SessionControlController(ctx)
     // Registered before history so reverse-order teardown closes every
-    // follower before waiting for already-admitted promotions.
+    // follower before waiting for already-admitted promotions and disposal checks.
     ctx.effect(() => async () => {
-      await Promise.allSettled([...this.promotions])
+      this.disposed = true
+      this.disposalTokens.clear()
+      await Promise.allSettled([...this.promotions, ...this.disposals])
     }, 'session-controller.promotions')
     // Assistant-stream observation must be live before the list read yields: an Agent's
     // opening frame arriving during that await would otherwise have no listener.
@@ -154,10 +159,14 @@ export class SessionController extends TypertRemoteService {
     ctx.plugin(ArchivedSessionGate)
 
     ctx.on('session/created', (session) => {
+      this.disposalTokens.delete(session.id)
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
+    ctx.on('api-session/removed', (sessionId) => {
+      this.disposalTokens.delete(sessionId)
+    })
     ctx.on('session/disposed', (session) => {
-      ctx.emit('api-session/removed', session.id)
+      this.handleSessionDisposed(session)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
       if (ctx.sessions.get(agent.id) === agent.session) {
@@ -175,6 +184,44 @@ export class SessionController extends TypertRemoteService {
     ctx.on('session/event', (session, event) => {
       if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
       ctx.emit('api-session/activity', session.id, event.time)
+    })
+  }
+
+  /**
+   * Relay `session/disposed` as a cold summary when a materialized persisted
+   * record remains on storage, and as `api-session/removed` otherwise.
+   * @param session - Session that just left the live Host registry.
+   */
+  private handleSessionDisposed(session: Session): void {
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence === undefined) {
+      this.ctx.emit('api-session/removed', session.id)
+      return
+    }
+    const sessionId = session.id
+    const token = {}
+    this.disposalTokens.set(sessionId, token)
+    const task = (async () => {
+      const stored = await persistence.stat(sessionId)
+      if (
+        this.disposed
+        || this.disposalTokens.get(sessionId) !== token
+        || this.ctx.sessions.get(sessionId) !== undefined
+      ) return
+      if (stored !== undefined && stored.formatStatus !== undefined && stored.header.cwd !== undefined) {
+        this.ctx.emit('api-session/added', this.listState.summarizeCold(stored))
+        return
+      }
+      this.ctx.emit('api-session/removed', sessionId)
+    })().catch((error: unknown) => {
+      this.ctx.logger.warn(
+        `session-controller: persistence check after disposal of "${sessionId}" failed: ${errorChain(error)}`,
+      )
+    })
+    this.disposals.add(task)
+    void task.finally(() => {
+      this.disposals.delete(task)
+      if (this.disposalTokens.get(sessionId) === token) this.disposalTokens.delete(sessionId)
     })
   }
 
