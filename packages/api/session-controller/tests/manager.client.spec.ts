@@ -1640,3 +1640,68 @@ describe('Session summary projection replacement', () => {
     expect(entry?.title).toBe('fresh')
   })
 })
+
+describe('Session removal recovery', () => {
+  it('clears removed on api-session/added and keeps handleRemoved idempotent', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+
+    manager.handleSessionAdded(summary(S1, { running: true, agentAvailable: true }))
+    const session = manager.get(S1)
+    expect(session.getSnapshot()).toMatchObject({ removed: false, running: true })
+
+    manager.handleSessionRemoved(S1)
+    manager.handleSessionRemoved(S1) // idempotent second call
+    expect(session.getSnapshot().removed).toBe(true)
+    expect(manager.getListSnapshot().items).toHaveLength(0)
+
+    manager.handleSessionAdded(summary(S1, { running: false, agentAvailable: false }))
+    expect(session.getSnapshot()).toMatchObject({ removed: false, running: false })
+    expect(manager.getListSnapshot().items).toEqual([
+      expect.objectContaining({ sessionId: S1, running: false }),
+    ])
+  })
+
+  it('clears removed when refreshList reports the session present again', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+
+    manager.handleSessionAdded(summary(S1, { running: false, agentAvailable: true }))
+    const session = manager.get(S1)
+    manager.handleSessionRemoved(S1)
+    expect(session.getSnapshot().removed).toBe(true)
+
+    remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1, { running: false, agentAvailable: false })] }))
+    await manager.refreshList()
+    expect(session.getSnapshot()).toMatchObject({ removed: false, running: false })
+    expect(manager.getListSnapshot().items).toEqual([
+      expect.objectContaining({ sessionId: S1, running: false }),
+    ])
+  })
+
+  it('keeps a persisted session usable after transient agent failure and cold re-summary', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+
+    manager.handleSessionAdded(summary(S1, { running: true, agentAvailable: true }))
+    const session = manager.get(S1)
+    manager.handleSessionError(S1, 'MCP startup failed')
+    manager.handleSessionAdded(summary(S1, { running: false, agentAvailable: false }))
+
+    expect(session.getSnapshot()).toMatchObject({
+      removed: false,
+      running: false,
+      lastAgentError: 'MCP startup failed',
+    })
+    expect(manager.getListSnapshot().items).toEqual([
+      expect.objectContaining({ sessionId: S1, running: false }),
+    ])
+
+    // Subsequent resume succeeds without requiring a page reload.
+    manager.handleSessionAdded(summary(S1, { running: true, agentAvailable: true }))
+    expect(session.getSnapshot()).toMatchObject({ removed: false, running: true })
+    expect(manager.getListSnapshot().items).toEqual([
+      expect.objectContaining({ sessionId: S1, running: true }),
+    ])
+  })
+})

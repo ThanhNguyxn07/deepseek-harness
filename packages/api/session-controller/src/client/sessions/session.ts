@@ -668,7 +668,15 @@ export class Session implements SessionFace {
 
   /** `api-session/removed` relay: flag the snapshot while retaining the resident instance. */
   handleRemoved(): void {
+    if (this.removed) return
     this.removed = true
+    this.notifier.markDirty()
+  }
+
+  /** Clear the removed flag when the Host reports the Session present again. */
+  handlePresent(): void {
+    if (!this.removed) return
+    this.removed = false
     this.notifier.markDirty()
   }
 

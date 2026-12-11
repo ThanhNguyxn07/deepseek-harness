@@ -10,6 +10,7 @@ import type TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import SessionController from '../src/index.ts'
@@ -298,5 +299,114 @@ describe('SessionController facade', () => {
     release.resolve(undefined)
     await disposal
     await expect(waiting).resolves.toMatchObject({ done: true })
+  })
+
+  it('re-emits a cold summary on session/disposed when a persisted session with cwd remains', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const sessionId = brandString<SessionId>('durable-disposed')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      list: () => Promise.resolve([header]),
+      stat: id => Promise.resolve(id === sessionId
+        ? { header, eventCount: SessionLogOffset(0), updatedAt: 10, revision: brandString<SessionPersistenceRevision>('r1') }
+        : undefined),
+    }) as never)
+    await createSessionTestController(ctx, defaults)
+
+    const added = vi.fn()
+    const removed = vi.fn()
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    ctx.emit('session/disposed', { id: sessionId } as never)
+    await vi.waitFor(() => {
+      expect(added).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId,
+        agentAvailable: false,
+        running: false,
+        cwd: '/workspace',
+      }))
+    })
+    expect(removed).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('emits api-session/removed on session/disposed when no visible persisted record exists', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const missingId = brandString<SessionId>('deleted-disposed')
+    const noCwdId = brandString<SessionId>('nocwd-disposed')
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      stat: id => Promise.resolve(id === noCwdId
+        ? {
+          header: { version: SESSION_FORMAT_VERSION, id: noCwdId, createdAt: 1, isSeeded: false },
+          eventCount: SessionLogOffset(0),
+          updatedAt: 10,
+          revision: brandString<SessionPersistenceRevision>('r1'),
+        }
+        : undefined),
+    }) as never)
+    await createSessionTestController(ctx, defaults)
+
+    const added = vi.fn()
+    const removed = vi.fn()
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    ctx.emit('session/disposed', { id: missingId } as never)
+    ctx.emit('session/disposed', { id: noCwdId } as never)
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledWith(missingId)
+      expect(removed).toHaveBeenCalledWith(noCwdId)
+    })
+    expect(added).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('suppresses stale disposal relay when the session reattaches or controller disposes during stat', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const reattachedId = brandString<SessionId>('reattached-disposed')
+    const failedId = brandString<SessionId>('stat-failed-disposed')
+    const pendingStat = Promise.withResolvers<undefined>()
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      stat: async (id) => {
+        if (id === failedId) throw new Error('disk read failed')
+        await pendingStat.promise
+        return undefined
+      },
+    }) as never)
+    await createSessionTestController(ctx, defaults)
+
+    const added = vi.fn()
+    const removed = vi.fn()
+    const logWarn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    ctx.on('api-session/added', added)
+    ctx.on('api-session/removed', removed)
+
+    ctx.emit('session/disposed', { id: failedId } as never)
+    await vi.waitFor(() => {
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('disk read failed'))
+    })
+
+    ctx.emit('session/disposed', { id: reattachedId } as never)
+    vi.spyOn(ctx.sessions, 'get').mockReturnValueOnce({ id: reattachedId } as never)
+    pendingStat.resolve(undefined)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(removed).not.toHaveBeenCalled()
+    expect(added).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
   })
 })

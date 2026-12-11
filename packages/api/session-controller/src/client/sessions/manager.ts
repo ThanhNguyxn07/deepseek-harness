@@ -428,6 +428,7 @@ export class SessionManager {
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
+            session.handlePresent()
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
           }
@@ -651,7 +652,12 @@ export class SessionManager {
   handleSessionAdded(summary: SessionSummary): void {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
+    const session = this.sessions.get(summary.sessionId)
+    if (session !== undefined) {
+      session.handlePresent()
+      session.handleBlank(this.effectiveBlank(summary))
+      session.handleRunning(summary.running)
+    }
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
   }
 
